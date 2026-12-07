@@ -3069,6 +3069,7 @@ class TestCatalogSmokeGateIsLanguageAgnostic:
             # ...and Stage B's migration, called straight after it. Unstubbed it
             # printed `command not found` and the run stayed green (port /review).
             '_runtime_render_migrate() { echo "STUB_MIGRATE"; }\n'
+            '_weather_ttl_migrate() { echo "STUB_TTL"; }\n'
             f"{prelude}"
             f"PYTHON={shlex.quote(str(wrapper))}\n"
             "REVERT_SHA=deadbeef\nUPDATE_FAILED_FILE=/dev/null\nHASH_FILE=/dev/null\n"

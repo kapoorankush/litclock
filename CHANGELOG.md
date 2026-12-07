@@ -4,6 +4,16 @@ All notable changes to LitClock are documented here. Format loosely follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- The clock now shows the current temperature, with today's low and high on a small bar beneath it.
+- The README notes that a user has the Raspberry Pi 3A+ working, and that the included case fits the Zero 2 W only.
+
+### Changed
+
+- Weather now refreshes every 15 minutes instead of every hour, and the clock no longer waits long on a slow weather service.
+- With an OpenWeatherMap key, the clock shows the current temperature only; OpenWeatherMap's free service does not report today's low and high.
+
 ## [v0.237.0] - 2026-11-26
 
 ### Added

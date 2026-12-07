@@ -325,6 +325,9 @@ class TestUpdateShStampBlockExecutes:
             # unstubbed and printed `command not found` on every marker-present
             # run while the tests stayed green (litclock-dev#871 port /review).
             "_runtime_render_migrate() { echo STUB_MIGRATE; }\n"
+            # litclock-dev#992's WEATHER_TTL move, also in the KEEP arm and also
+            # kept out of ROLLBACK_MODE; driven for real in test_current_temp.py.
+            "_weather_ttl_migrate() { echo STUB_TTL; }\n"
             f"{self._budget_helpers()}"
             # Stub AFTER the lifted helpers so the stub wins; the guard itself
             # is the real one.
@@ -354,6 +357,9 @@ class TestUpdateShStampBlockExecutes:
         assert "STUB_MIGRATE" not in absent.stdout, "no marker, nothing to migrate to"
         rollback = self._run(dirs[2], marker_exists=True, validator_rc=0, rollback_mode=True)
         assert "STUB_MIGRATE" not in rollback.stdout, "a rollback must never flip the flag"
+        # litclock-dev#992: the TTL move needs no marker, but never runs in a rollback.
+        assert "STUB_TTL" in present.stdout and "STUB_TTL" in absent.stdout
+        assert "STUB_TTL" not in rollback.stdout, "a rollback must not rewrite env.sh"
         for r in (present, absent, rollback):
             assert "command not found" not in r.stderr, f"an unstubbed call in the KEEP arm:\n{r.stderr}"
             assert "REACHED_END" in r.stdout

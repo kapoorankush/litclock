@@ -4,7 +4,7 @@
 
 | Part | Notes | Approx. Cost |
 |------|-------|--------------|
-| [Raspberry Pi Zero 2 W](https://www.raspberrypi.com/products/raspberry-pi-zero-2-w/) | Must be a Zero 2 W (see below). Pre-soldered header (Zero 2 **WH**) is easiest; otherwise solder your own or fit a solderless **hammer header** | $15 list |
+| [Raspberry Pi Zero 2 W](https://www.raspberrypi.com/products/raspberry-pi-zero-2-w/) | The board LitClock is built for (see below). Pre-soldered header (Zero 2 **WH**) is easiest; otherwise solder your own or fit a solderless **hammer header** | $15 list |
 | [Waveshare 7.5" e-Paper HAT (V2)](https://www.waveshare.com/7.5inch-e-paper-hat.htm) | **V2 only** (see below) — 800x480, black/white — [buy on Amazon](https://www.amazon.com/dp/B075R4QY3L) | $60 |
 | microSDHC card | 32 GB recommended | $10 |
 | Micro-USB power cable | 5V/2A minimum | $10 |
@@ -13,7 +13,9 @@
 
 ### Before you buy the Pi
 
-**The Zero 2 W is the only board LitClock is tested on.** The image, the display code, the GPIO wiring and the case are all built and verified against that single board. No other Raspberry Pi is supported, and none has been tried — the case is cut for the Zero 2 W's 65x30mm footprint, and nothing in the e-ink path has been validated on other hardware. A larger 64-bit Pi (3/4/5) will probably boot the image, but that is unverified territory and you would be debugging it yourself.
+**The Zero 2 W is the only board LitClock is tested on.** The image, the display code, the GPIO wiring and the case are all built and verified against that single board.
+
+**A user reports the Raspberry Pi 3A+ works with no software changes** (December 2026): same image, same display, same wiring. We have not tested it ourselves, so treat it as a community report rather than a supported board. **The included case does not fit it** — the case is cut for the Zero 2 W's 65x30mm footprint, and the 3A+ is larger, so you will need a case of your own. It also wants a stronger supply: Raspberry Pi recommends 5V/2.5A for the 3A+, against the 2A that is enough for the Zero 2 W. Other 64-bit Pis (3B/4/5) will probably boot the image too, but nobody has reported back on them yet, and you would be debugging it yourself.
 
 **A 32-bit Pi will not work at all.** The image is 64-bit (arm64), so an original Pi Zero W or a Pi 1/2 (ARMv6/ARMv7) shows no boot activity whatsoever — no display, no WiFi, nothing on the network, and no error to read. If a freshly flashed card does absolutely nothing, check which board you have before anything else.
 
@@ -71,6 +73,8 @@ SPI is already enabled by the image, so there is nothing to configure. If the di
 For troubleshooting display issues, see the [Waveshare wiki](https://www.waveshare.com/wiki/7.5inch_e-Paper_HAT) and [demo repository](https://github.com/waveshare/e-Paper).
 
 ## 3D-Printed Case
+
+**The case fits the Raspberry Pi Zero 2 W only.** It is cut for the Zero 2 W's 65x30mm footprint, so a larger board such as the Pi 3A+ needs a different case.
 
 The case design comes from Arthur Gassner's [Time Teller](https://github.com/arthurgassner/timeteller) project (CC BY) — a literary clock built on the same hardware (RPi Zero 2W + Waveshare 7.5" e-Paper). The design is fully compatible with LitClock.
 

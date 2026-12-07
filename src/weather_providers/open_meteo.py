@@ -1,6 +1,6 @@
 import logging
 
-from weather_providers.base_provider import BaseWeatherProvider
+from weather_providers.base_provider import BaseWeatherProvider, _is_number, _is_range
 
 # WMO Weather interpretation codes
 # Reference: https://open-meteo.com/en/docs
@@ -131,16 +131,40 @@ class OpenMeteo(BaseWeatherProvider):
         response_data = self.get_response_data(url)
         logging.debug(response_data)
 
-        weather_code = int(response_data["current"]["weather_code"])
-        temp_max = response_data["daily"]["temperature_2m_max"][0]
-        temp_min = response_data["daily"]["temperature_2m_min"][0]
+        # Each part read on its own (litclock-dev#992): a reply missing its
+        # daily block still has a current reading worth painting, and the
+        # other way round. The renderer decides which layout the parts allow.
+        current = response_data.get("current") if isinstance(response_data.get("current"), dict) else {}
+        daily = response_data.get("daily") if isinstance(response_data.get("daily"), dict) else {}
 
-        description = WMO_DESCRIPTIONS.get(weather_code, "Unknown")
+        try:
+            weather_code = int(current["weather_code"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            weather_code = None
+
         is_day = self.is_daytime(self.location_lat, self.location_long)
-
         return {
-            "temperatureMin": temp_min,
-            "temperatureMax": temp_max,
-            "icon": self.get_icon_from_wmo_code(weather_code, is_day),
-            "description": description,
+            "temperatureMin": _first(daily.get("temperature_2m_min")),
+            "temperatureMax": _first(daily.get("temperature_2m_max")),
+            "temperatureNow": current.get("temperature_2m"),
+            "fetchedAt": self.fetched_at,
+            "stale": self.served_stale,
+            "icon": self.get_icon_from_wmo_code(weather_code, is_day) if weather_code is not None else None,
+            "description": WMO_DESCRIPTIONS.get(weather_code, "Unknown"),
         }
+
+    def _payload_usable(self, payload):
+        """At least one paintable part: a current reading or today's range."""
+        if not isinstance(payload, dict):
+            return False
+        current = payload.get("current") if isinstance(payload.get("current"), dict) else {}
+        daily = payload.get("daily") if isinstance(payload.get("daily"), dict) else {}
+        return _is_number(current.get("temperature_2m")) or _is_range(
+            _first(daily.get("temperature_2m_max")), _first(daily.get("temperature_2m_min"))
+        )
+
+
+def _first(values):
+    """The first element of a list, or None for anything else (a missing,
+    empty or malformed daily array)."""
+    return values[0] if isinstance(values, list) and values else None

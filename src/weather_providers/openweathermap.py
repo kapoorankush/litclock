@@ -1,6 +1,6 @@
 import logging
 
-from weather_providers.base_provider import BaseWeatherProvider
+from weather_providers.base_provider import BaseWeatherProvider, _is_number
 
 
 class OpenWeatherMap(BaseWeatherProvider):
@@ -93,14 +93,33 @@ class OpenWeatherMap(BaseWeatherProvider):
         response_data = self.get_response_data(url)
         logging.debug(response_data)
 
-        weather_data = response_data["main"]
-        weather_description = response_data["weather"][0]
+        weather_data = response_data.get("main") if isinstance(response_data.get("main"), dict) else {}
+        conditions = response_data.get("weather")
+        first = conditions[0] if isinstance(conditions, list) and conditions else None
+        weather_description = first if isinstance(first, dict) else {}
         logging.debug(f"get_weather() - {weather_data}")
 
         is_day = self.is_daytime(self.location_lat, self.location_long)
+        try:
+            icon = self.get_icon_from_openweathermap_weathercode(weather_description["id"], is_day)
+        except (KeyError, TypeError):
+            icon = None
         return {
-            "temperatureMin": weather_data["temp_min"],
-            "temperatureMax": weather_data["temp_max"],
-            "icon": self.get_icon_from_openweathermap_weathercode(weather_description["id"], is_day),
-            "description": weather_description["description"].title(),
+            # litclock-dev#992, owner decision 2026-12-06: no range. The
+            # /data/2.5/weather endpoint's temp_min/temp_max are the spread
+            # across the city AT THE OBSERVATION TIME, not today's low and
+            # high, so the low-high bar would present them as something they
+            # are not. OpenWeatherMap clocks show the current reading alone.
+            "temperatureMin": None,
+            "temperatureMax": None,
+            "temperatureNow": weather_data.get("temp"),
+            "fetchedAt": self.fetched_at,
+            "stale": self.served_stale,
+            "icon": icon,
+            "description": str(weather_description.get("description", "")).title(),
         }
+
+    def _payload_usable(self, payload):
+        """A current reading is the only thing this provider paints."""
+        main = payload.get("main") if isinstance(payload, dict) else None
+        return isinstance(main, dict) and _is_number(main.get("temp"))
