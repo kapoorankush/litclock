@@ -970,6 +970,9 @@ echo -e "${GREEN}done${NC}"
 # copy (survives a no-reboot reset) and any legacy SD-resident file.
 echo -n "Clearing weather cache... "
 rm -f "$INSTALL_DIR"/weather-cache*.json /run/litclock/weather-cache*.json 2>/dev/null || true
+# litclock-dev#992: the fetch back-off markers sit beside the cache and are
+# named after the coordinates, so they go with it.
+rm -f /run/litclock/weather-cache*.json.failed 2>/dev/null || true
 echo -e "${GREEN}done${NC}"
 
 # litclock-dev#666/litclock-dev#664 — rotate on EVERY non-gift path when the WiFi is going,

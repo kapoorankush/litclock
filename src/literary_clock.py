@@ -2,6 +2,7 @@ import argparse
 import functools
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -14,6 +15,7 @@ from datetime import datetime, timedelta
 from glob import glob
 from pathlib import Path
 from random import randrange
+from typing import NamedTuple
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps, features
 
@@ -313,6 +315,29 @@ LOCKUP_MIN_X = 18  # stay clear of the update-failed glyph zone (ink x<=16)
 # "-40°C" tied the slot, then "100°C" beat it ("0" is wider than "9" in
 # Literata and °C wider than °F). ~600 textbbox probes, once per process.
 TEMP_BAND = (-99, 199)  # also the _format_temp acceptance band
+# litclock-dev#992 — the current temperature (layout "C", owner pick
+# 2026-12-06): the current reading large, and under it today's low and high
+# either side of a bar with a dot at where now sits between them. Used only
+# when all three are fit to show; otherwise the strip falls back (see
+# _compose_masthead). Sized over the whole TEMP_BAND in both units, like the
+# two-line slot above, and held to the cell by tests/test_current_temp.py.
+NOW_FONT_SIZE = 34
+RANGE_FONT_SIZE = 15
+NOW_ICON_X = 22
+NOW_COL_LEFT = NOW_ICON_X + ICON_SIZE + LOCKUP_GAP - 4
+NOW_COL_RIGHT = WEATHER_CELL_RIGHT - 6
+NOW_BASELINE = 42
+NOW_ALONE_BASELINE = 50  # current with no usable high/low: centred in the cell
+RANGE_BAR_Y = RULE_TOP - RULE_CLEARANCE - 9
+RANGE_LABEL_GAP = 6
+RANGE_DOT_R = 5
+# How old a reading may be and still be painted, on the stale-response path
+# only (base_provider.MAX_STALE_S hands back the last good response after a
+# failed fetch, with ``stale`` set). A normal cache hit is as fresh as the
+# owner's WEATHER_TTL makes it — applying this limit there flipped the layout
+# for 15 minutes every hour on a clock left on 3600 (litclock-dev#992 review). Today's high
+# and low are checked against the painted minute's date on every path.
+NOW_MAX_AGE_S = 45 * 60
 # litclock-dev#532 D3: the date's INK may end 8px short of the quiet-zone
 # carve (x=701, which _composite_settings_qr whites out AFTER the masthead is
 # drawn — the QR's own edge is 12px further right, and measuring to it let a
@@ -403,6 +428,8 @@ def _masthead_metrics() -> dict:
     group = ICON_SIZE + LOCKUP_GAP + slot
     icon_x = max((WEATHER_CELL_RIGHT - group) // 2, LOCKUP_MIN_X)  # centers in 0..WEATHER_CELL_RIGHT
     _masthead_cache.update(
+        now_font=ImageFont.truetype(FONT_PATH, NOW_FONT_SIZE),
+        range_font=ImageFont.truetype(FONT_PATH, RANGE_FONT_SIZE),
         date_font=date_font,
         temp_font=temp_font,
         temp_asc=temp_font.getmetrics()[0],
@@ -421,13 +448,76 @@ def _format_temp(value, degrees: str) -> str | None:
     caller suppresses weather for this render. Prevents API garbage from
     crashing the per-minute render (round(None)) or drawing junk into the
     fixed-width lockup slot."""
+    if isinstance(value, bool):  # JSON true is an int to float(): never a temperature
+        return None
     try:
         n = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # Overflow: a JSON integer past float range
         return None
     if not (TEMP_BAND[0] <= n <= TEMP_BAND[1]):  # NaN-safe; band == slot sizing domain
         return None
     return f"{round(n):d}{degrees}"
+
+
+class WeatherFields(NamedTuple):
+    """What the masthead may paint from one provider payload (litclock-dev#992)."""
+
+    now: str | None
+    range_pos: float | None
+    high: str | None
+    low: str | None
+    icon_ok: bool
+
+
+def _weather_fields(
+    weather: dict, degrees: str, target: datetime | None = None, wall_clock: float | None = None
+) -> WeatherFields:
+    """The masthead's weather strings from a provider payload, each None when
+    it is not fit to paint.
+
+    * The current reading and the icon describe the moment of the fetch. They
+      are dropped past NOW_MAX_AGE_S, but only on a payload the provider
+      marked ``stale`` (the last good response after a failed fetch); a
+      normal cache hit is as fresh as WEATHER_TTL makes it.
+    * Today's high and low are dropped once the PAINTED minute (``target``,
+      not the wall clock: the 23:59:56 run paints 00:00) is on a later date
+      than the fetch, and when the high is below the low (malformed).
+      Accepted consequence: the 00:00 frame (rendered at 23:59:56, from a
+      cache written the day before) shows the current reading alone for that
+      one minute; the 00:00:56 run refetches and the bar returns. A fetch at
+      23:59:56 could not help — Open-Meteo would still answer with the old
+      day's range — so dropping it is the honest frame (litclock-dev#992 review).
+    * ``fetchedAt`` missing or unparseable counts as fresh.
+
+    With all three present the high and low are bare degrees (the bar
+    layout); with only the high and low they keep their unit (the two-line
+    layout every clock has drawn until now)."""
+    now_s = _time.time() if wall_clock is None else wall_clock
+    painted = (target or datetime.fromtimestamp(now_s)).date()
+    try:
+        fetched_at = float(weather.get("fetchedAt"))
+    except (TypeError, ValueError, OverflowError):
+        fetched_at = None
+    if fetched_at is not None and math.isfinite(fetched_at):
+        fresh_enough = not weather.get("stale") or now_s - fetched_at <= NOW_MAX_AGE_S
+        day_ok = datetime.fromtimestamp(fetched_at).date() >= painted
+    else:
+        fresh_enough = day_ok = True
+
+    temp_now = _format_temp(weather.get("temperatureNow"), degrees) if fresh_enough else None
+    hi_raw, lo_raw = weather.get("temperatureMax"), weather.get("temperatureMin")
+    temp_high = _format_temp(hi_raw, degrees) if day_ok else None
+    temp_low = _format_temp(lo_raw, degrees) if day_ok else None
+    if temp_high is not None and temp_low is not None and float(hi_raw) < float(lo_raw):
+        temp_high = temp_low = None  # an inverted range is garbage, not a range
+    if temp_high is None or temp_low is None:
+        return WeatherFields(temp_now, None, None, None, fresh_enough)
+    if temp_now is None:
+        return WeatherFields(None, None, temp_high, temp_low, fresh_enough)
+    hi, lo, cur = float(hi_raw), float(lo_raw), float(weather["temperatureNow"])
+    range_pos = 0.5 if hi == lo else min(max((cur - lo) / (hi - lo), 0.0), 1.0)
+    bare = degrees[:1]  # "°F" -> "°": the unit is on the reading above
+    return WeatherFields(temp_now, range_pos, _format_temp(hi, bare), _format_temp(lo, bare), fresh_enough)
 
 
 def masthead_date(now: datetime, catalog=None) -> str:
@@ -578,6 +668,46 @@ def _draw_time_lockup(draw, mh: dict, time_text: str, date_text: str) -> tuple[i
     return left, left + width
 
 
+def _paste_icon(image, icon_path: str | None, x: int, y: int) -> None:
+    """Paste a weather icon at (x, y); a missing or corrupt icon leaves the
+    area blank and never raises (litclock-dev#538 review)."""
+    if not icon_path:
+        return
+    try:
+        icon_image = ImageOps.invert(Image.open(icon_path).resize((ICON_SIZE, ICON_SIZE), Image.NEAREST).convert("L"))
+        image.paste(icon_image, (x, y))
+    except OSError as e:
+        logging.error(f"Weather icon unusable ({icon_path}): {e}; leaving icon area blank")
+
+
+def _draw_now_cell(image, draw, mh, temp_now, temp_high, temp_low, range_pos, icon_path) -> None:
+    """The current-temperature cell (litclock-dev#992, layout C): the reading
+    centred in the text column, and under it ``low ---o--- high``. Without a
+    usable high/low the reading sits alone, centred in the cell."""
+    _paste_icon(image, icon_path, NOW_ICON_X, RULE_TOP - RULE_CLEARANCE - ICON_SIZE)
+    cx = (NOW_COL_LEFT + NOW_COL_RIGHT) // 2
+    have_range = temp_high is not None and temp_low is not None
+    baseline = NOW_BASELINE if have_range else NOW_ALONE_BASELINE
+    left, _, right, _ = draw.textbbox((0, 0), temp_now, font=mh["now_font"])
+    draw.text((cx - (right - left) // 2 - left, baseline), temp_now, font=mh["now_font"], anchor="ls", fill=0)
+    if not have_range:
+        return
+    font = mh["range_font"]
+    label_baseline = RANGE_BAR_Y + RANGE_DOT_R
+    draw.text((NOW_COL_LEFT, label_baseline), temp_low, font=font, anchor="ls", fill=0)
+    hi_w = draw.textbbox((0, 0), temp_high, font=font)[2]
+    draw.text((NOW_COL_RIGHT - hi_w, label_baseline), temp_high, font=font, anchor="ls", fill=0)
+    x0 = NOW_COL_LEFT + draw.textbbox((0, 0), temp_low, font=font)[2] + RANGE_LABEL_GAP
+    x1 = NOW_COL_RIGHT - hi_w - RANGE_LABEL_GAP
+    draw.line([(x0, RANGE_BAR_Y), (x1, RANGE_BAR_Y)], fill=0, width=2)
+    p = 0.5 if range_pos is None else min(max(range_pos, 0.0), 1.0)
+    # The dot's centre travels a radius in from each end, so a reading at or
+    # past the low or high keeps the dot on the bar instead of 1px off the
+    # label (bench glass check, 2026-12-06: `-12°●` and `●64°`).
+    dx = round(x0 + RANGE_DOT_R + p * (x1 - x0 - 2 * RANGE_DOT_R))
+    draw.ellipse([dx - RANGE_DOT_R, RANGE_BAR_Y - RANGE_DOT_R, dx + RANGE_DOT_R, RANGE_BAR_Y + RANGE_DOT_R], fill=0)
+
+
 def _compose_masthead(
     image,
     draw,
@@ -586,8 +716,15 @@ def _compose_masthead(
     temp_low: str | None,
     icon_path: str | None,
     time_text: str | None = None,
+    temp_now: str | None = None,
+    range_pos: float | None = None,
 ):
     """Draw the top strip: date, weather lockup (when temps present), rules.
+    The weather cell takes one of three layouts (litclock-dev#992): with
+    ``temp_now`` AND both temps, the current reading over a low-high bar
+    (``temp_high``/``temp_low`` are then bare degrees, and ``range_pos`` in
+    0..1 places the dot); with both temps only, the two-line high/low it has
+    always drawn; with ``temp_now`` only, the current reading alone.
     With ``time_text`` (fortune mode, litclock-dev#533) the dateline becomes
     the time-and-date lockup instead; nothing else in the strip moves.
     Call AFTER the quote paste — the rule's bottom ink row (DIVIDER_Y+2 ==
@@ -595,19 +732,15 @@ def _compose_masthead(
     always has. A missing/corrupt icon leaves the icon area blank but never
     moves the temps (fixed slot geometry) and never raises."""
     mh = _masthead_metrics()
-    have_weather = temp_high is not None and temp_low is not None
-    if have_weather:
-        if icon_path:
-            try:
-                icon_image = ImageOps.invert(
-                    Image.open(icon_path).resize((ICON_SIZE, ICON_SIZE), Image.NEAREST).convert("L")
-                )
-                image.paste(icon_image, (mh["icon_x"], mh["icon_y"]))
-            except OSError as e:
-                # FileNotFoundError AND corrupt-file (UnidentifiedImageError
-                # is an OSError subclass) — litclock-dev#538 review: the old narrow
-                # except let a corrupt icon kill the whole render.
-                logging.error(f"Weather icon unusable ({icon_path}): {e}; leaving icon area blank")
+    have_range = temp_high is not None and temp_low is not None
+    have_weather = have_range or temp_now is not None
+    if temp_now is not None:
+        _draw_now_cell(image, draw, mh, temp_now, temp_high, temp_low, range_pos, icon_path)
+    elif have_weather:
+        # FileNotFoundError AND corrupt-file (UnidentifiedImageError is an
+        # OSError subclass) — litclock-dev#538 review: the old narrow except let a
+        # corrupt icon kill the whole render. _paste_icon keeps that.
+        _paste_icon(image, icon_path, mh["icon_x"], mh["icon_y"])
         for line_text, line_baseline in (
             (temp_high, mh["baseline"] - TEMP_LINE_PITCH),
             (temp_low, mh["baseline"]),
@@ -996,22 +1129,39 @@ def main(at: datetime | None = None):
     else:
         logging.info("No location configured, skipping weather")
 
+    # ONE offset target, threaded through every downstream time site: the quote
+    # pick, the masthead date, the time-fallback draw, the status file, the
+    # nightly clear gate and the weather's day check (litclock-dev#992).
+    # Independent datetime.now() calls would disagree with it — at 23:59:56
+    # the masthead date must already be tomorrow's.
+    #
+    # (Why aware arithmetic, and why datetime.now(): _render_target.)
+    now = at if at is not None else _render_target()
+
     image = Image.new(mode="1", size=DISPLAY_SIZE, color=255)
 
-    temp_high = temp_low = icon_path = None
+    temp_high = temp_low = icon_path = temp_now = range_pos = None
     if weather is not None and not isinstance(weather, dict):
         logging.warning(f"weather payload is not a mapping ({type(weather).__name__}); suppressing weather")
         weather = None
     if weather is not None:
         degrees = "°F" if units == "imperial" else "°C"
-        temp_high = _format_temp(weather.get("temperatureMax"), degrees)
-        temp_low = _format_temp(weather.get("temperatureMin"), degrees)
-        if temp_high is None or temp_low is None:
+        try:
+            fields = _weather_fields(weather, degrees, target=now)
+        except Exception as error:
+            # The smoke gate renders with weather off, so nothing reverts a
+            # release whose weather path raises: it costs the weather, never
+            # the frame (litclock-dev#992 port review).
+            logging.warning(f"weather fields failed ({type(error).__name__}: {error}); suppressing weather")
+            fields = WeatherFields(None, None, None, None, False)
+        temp_now, range_pos, temp_high, temp_low = fields.now, fields.range_pos, fields.high, fields.low
+        if temp_now is None and (temp_high is None or temp_low is None):
             # Malformed provider payload (None/NaN/non-numeric/absurd) —
             # suppress weather for this render rather than crash or draw
             # garbage into the masthead (litclock-dev#538 review).
             logging.warning(
-                f"weather temps unusable (max={weather.get('temperatureMax')!r} "
+                f"weather temps unusable (now={weather.get('temperatureNow')!r} "
+                f"max={weather.get('temperatureMax')!r} "
                 f"min={weather.get('temperatureMin')!r}); suppressing weather"
             )
             weather = None
@@ -1021,15 +1171,10 @@ def main(at: datetime | None = None):
             # icon may be absent/garbage without costing the temps —
             # _compose_masthead handles icon_path=None (litclock-dev#541 review)
             icon_path = os.path.join(PROJECT_ROOT, "icons", f"{icon}.xbm") if isinstance(icon, str) and icon else None
-            logging.debug(f"Weather: {temp_high} / {temp_low}, icon: {icon_path}")
+            if not fields.icon_ok:
+                icon_path = None  # describes conditions from a stale response (litclock-dev#992 review)
+            logging.debug(f"Weather: now {temp_now}, {temp_high} / {temp_low}, icon: {icon_path}")
 
-    # ONE offset target, threaded through every downstream time site: the quote
-    # pick, the masthead date, the time-fallback draw, the status file and the
-    # nightly clear gate. Independent datetime.now() calls would disagree with
-    # it — at 23:59:56 the masthead date must already be tomorrow's.
-    #
-    # (Why aware arithmetic, and why datetime.now(): _render_target.)
-    now = at if at is not None else _render_target()
     mode = _content_mode()
     quote_meta = get_current_fortune(now) if mode == "fortune" else None
     fallback_reason: str | None = None
@@ -1070,7 +1215,29 @@ def main(at: datetime | None = None):
     # the time on EVERY frame, including a quote fallback, so the panel never
     # reconfigures itself minute to minute.
     time_text = _clock_text(now) if mode == "fortune" else None
-    _compose_masthead(image, draw, masthead_date(now), temp_high, temp_low, icon_path, time_text=time_text)
+    date_text = masthead_date(now)
+    try:
+        _compose_masthead(
+            image,
+            draw,
+            date_text,
+            temp_high,
+            temp_low,
+            icon_path,
+            time_text=time_text,
+            temp_now=temp_now,
+            range_pos=range_pos,
+        )
+    except Exception as e:
+        if temp_high is None and temp_low is None and temp_now is None:
+            raise
+        # litclock-dev#992: the smoke gate renders with weather off, so a
+        # defect in the weather cell would reach every weather-enabled clock
+        # unreverted. Cost it the weather, never the frame: blank the strip
+        # above the rule and compose again without weather.
+        logging.error(f"Weather cell failed to draw ({e!r}); painting this frame without weather")
+        draw.rectangle([0, 0, DISPLAY_SIZE[0], RULE_TOP - 1], fill=255)
+        _compose_masthead(image, draw, date_text, None, None, None, time_text=time_text)
 
     _stamp_update_failed_glyph(image, draw)
     _composite_settings_qr(image)

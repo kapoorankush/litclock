@@ -34,7 +34,7 @@ Four steps, roughly an afternoon (most of it waiting for the 3D printer).
 
 | Part | Notes | ~Cost |
 |------|-------|-------|
-| [Raspberry Pi Zero 2 W](https://www.raspberrypi.com/products/raspberry-pi-zero-2-w/) | **Zero 2 W only** — the only board this is tested on (see note). For the 40-pin header: buy the **WH** variant pre-soldered, solder your own, or tap in a solderless **hammer header** — no iron needed | $15 list |
+| [Raspberry Pi Zero 2 W](https://www.raspberrypi.com/products/raspberry-pi-zero-2-w/) | **Built for the Zero 2 W** — the only board this is tested on (see note). For the 40-pin header: buy the **WH** variant pre-soldered, solder your own, or tap in a solderless **hammer header** — no iron needed | $15 list |
 | [Waveshare 7.5" e-Paper HAT (V2)](https://www.amazon.com/dp/B075R4QY3L) | **V2 only**, the one tested panel — Waveshare **SKU 13504**, Amazon **ASIN B075R4QY3L**. 800×480, black/white. Not the tri-colour B/C, not the 7.5" HD, not V1 (see note) ([product page](https://www.waveshare.com/7.5inch-e-paper-hat.htm)) | $60 |
 | microSDHC card | 32 GB recommended | $10 |
 | Micro-USB power supply | 5V/2A minimum | $10 |
@@ -43,7 +43,9 @@ Four steps, roughly an afternoon (most of it waiting for the 3D printer).
 
 Full details in **[Hardware Assembly](docs/hardware-assembly.md)**.
 
-> **The Raspberry Pi Zero 2 W is the only board LitClock is tested on.** Everything here — the image, the display code, the wiring, the case — is built and verified against that one board. Other Pis are not supported and have not been tried: the case is cut for the Zero's footprint, and nothing about the e-ink path has been validated anywhere else. A larger 64-bit Pi (3/4/5) may boot the image, but none of it is verified, so treat that as your own experiment rather than a supported build.
+> **The Raspberry Pi Zero 2 W is the only board LitClock is tested on.** Everything here — the image, the display code, the wiring, the case — is built and verified against that one board. Other Pis are not supported.
+>
+> **A user reports the Raspberry Pi 3A+ works with no software changes** — same image, same display, same wiring. We have not tested it ourselves, so treat it as a community report rather than a supported board. The 3A+ needs a 5V/2.5A supply, and **the included case does not fit it**: the case is cut for the Zero 2 W's footprint, so you will need a case of your own. Other 64-bit Pis (3B/4/5) may boot the image too, but nobody has reported back on them yet, so treat that as your own experiment.
 >
 > A **32-bit** Pi cannot run it at all. The image is 64-bit (arm64), so an original Pi Zero W or a Pi 1/2 (ARMv6/ARMv7) shows no boot activity whatsoever — no display, no WiFi, nothing on the network, and no error message to go on. Worth ruling out first if a freshly flashed card seems dead.
 >
@@ -138,7 +140,7 @@ rm -f "$REQ"
 
 ### 3. Print and assemble the case
 
-Print-ready case files are in [`3d-models/`](3d-models/) — three PLA parts modified from [Arthur Gassner's Time Teller](https://timeteller.arthurgassner.com) case design (CC BY) for direct micro-USB power (no adapter needed), plus a ready-to-slice Bambu Studio print project. Then:
+Print-ready case files for the Zero 2 W are in [`3d-models/`](3d-models/) — three PLA parts modified from [Arthur Gassner's Time Teller](https://timeteller.arthurgassner.com) case design (CC BY) for direct micro-USB power (no adapter needed), plus a ready-to-slice Bambu Studio print project. Then:
 
 1. Connect the e-Paper HAT to the Pi's 40-pin header, and the display to the HAT via the ribbon cable
 2. Insert the flashed SD card into the Pi — do this **before** closing the case
@@ -228,8 +230,8 @@ export WEATHER_UNITS=imperial
 # Quote content
 export ALLOW_NSFW_QUOTES=false
 
-# Weather cache duration in seconds (default: 3600)
-export WEATHER_TTL=3600
+# Weather cache duration in seconds (default: 900, i.e. 15 minutes)
+export WEATHER_TTL=900
 
 # Optional: use OpenWeatherMap instead of the default Open-Meteo (leave blank for Open-Meteo)
 # export OPENWEATHERMAP_APIKEY=
@@ -241,7 +243,7 @@ export WEATHER_TTL=3600
 | `WEATHER_LONGITUDE` | Location longitude (set by setup / the app; see "Overriding location coordinates" below) |
 | `WEATHER_UNITS` | `imperial` (Fahrenheit) or `metric` (Celsius) |
 | `ALLOW_NSFW_QUOTES` | Show quotes with mature content (default: `false`) |
-| `WEATHER_TTL` | Weather cache duration in seconds (default: `3600`) |
+| `WEATHER_TTL` | Weather cache duration in seconds (default: `900`). Updates move a clock still on the old `3600` default to `900` once; set `3600` again afterwards and it stays |
 | `OPENWEATHERMAP_APIKEY` | Optional — use OpenWeatherMap instead of Open-Meteo (see below) |
 | `LITCLOCK_CONTENT_MODE` | `quotes` (default) or `fortune` — see [Fortune mode](#fortune-mode-experimental) |
 | `LITCLOCK_FORTUNE_DWELL_MINUTES` | Minutes each fortune stays up, 1–60 (default: `1`) |
@@ -256,7 +258,7 @@ By default the clock uses Open-Meteo, which is free and requires no signup. If y
 2. Edit `/home/pi/litclock/env.sh` and set `OPENWEATHERMAP_APIKEY=your_key_here`.
 3. Restart the timer: `sudo systemctl restart litclock.timer`.
 
-The OpenWeatherMap free tier allows 1,000 calls per day; the clock caches forecasts for an hour by default, so usage stays well within limits.
+The OpenWeatherMap free tier allows 1,000 calls per day; the clock caches weather for 15 minutes by default (about 96 calls a day), so usage stays well within limits. With OpenWeatherMap the clock shows the current temperature only, without today's low and high: its free endpoint does not report a daily range.
 </details>
 
 <details>

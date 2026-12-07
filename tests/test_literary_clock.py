@@ -1304,10 +1304,81 @@ class TestMainWeatherHardening:
     def test_non_mapping_payload_survives(self, monkeypatch):
         self._run_main(monkeypatch, ["not", "a", "dict"])
 
+    def test_a_raising_weather_step_costs_the_weather_not_the_frame(self, monkeypatch):
+        """The smoke gate renders with weather off, so nothing would revert a
+        release whose weather step raises (litclock-dev#992 port review)."""
+
+        def broken(*a, **k):
+            raise ValueError("bad weather value")
+
+        monkeypatch.setattr(literary_clock, "_weather_fields", broken)
+        img = self._run_main(monkeypatch, {"temperatureNow": 45, "temperatureMax": 47, "temperatureMin": 39})
+        region = img.crop((0, 0, 228, 77))
+        assert region.point(lambda v: 255 if v == 0 else 0).getbbox() is None
+
     def test_garbage_temps_suppress_weather(self, monkeypatch):
         img = self._run_main(monkeypatch, {"temperatureMax": "N/A", "temperatureMin": None, "icon": "sun"})
         region = img.crop((0, 0, 228, 77))
         assert region.point(lambda v: 255 if v == 0 else 0).getbbox() is None
+
+    # ── litclock-dev#992: the current temperature reaches the panel ──────
+
+    @staticmethod
+    def _cell_ink(img):
+        return img.crop((0, 0, 224, 77)).point(lambda v: 255 if v == 0 else 0).getbbox()
+
+    def test_current_reading_changes_the_cell(self, monkeypatch):
+        """main() threads temp_now/range_pos into the masthead: drop either and
+        the bar layout never paints."""
+        bar = self._run_main(monkeypatch, {"temperatureNow": 45, "temperatureMax": 47, "temperatureMin": 39})
+        two = self._run_main(monkeypatch, {"temperatureMax": 47, "temperatureMin": 39})
+        assert bar.crop((0, 0, 224, 77)).tobytes() != two.crop((0, 0, 224, 77)).tobytes()
+
+    def test_current_reading_alone_is_not_suppressed(self, monkeypatch):
+        img = self._run_main(monkeypatch, {"temperatureNow": 45, "temperatureMax": None, "temperatureMin": None})
+        assert self._cell_ink(img) is not None
+
+    def test_a_stale_icon_is_not_painted(self, monkeypatch):
+        """A last-good response past NOW_MAX_AGE_S keeps its high/low but not
+        its icon, which describes conditions from hours ago."""
+        import time as _t
+
+        old = _t.time() - literary_clock.NOW_MAX_AGE_S - 60
+        base = {"temperatureNow": 45, "temperatureMax": 47, "temperatureMin": 39, "fetchedAt": old, "stale": True}
+        with_icon = self._run_main(monkeypatch, {**base, "icon": "sun"})
+        no_icon = self._run_main(monkeypatch, base)
+        assert with_icon.crop((0, 0, 224, 77)).tobytes() == no_icon.crop((0, 0, 224, 77)).tobytes()
+
+    def test_the_midnight_frame_drops_yesterdays_range(self, monkeypatch):
+        """The 23:59:56 run paints 00:00, so main() must judge the range by the
+        painted minute: today's high and low would sit beside tomorrow's date."""
+        import time as _t
+
+        today = datetime.fromtimestamp(_t.time()).date()
+
+        class LastSecondsDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(today.year, today.month, today.day, 23, 59, 56)
+
+        monkeypatch.setattr(literary_clock, "datetime", LastSecondsDT)
+        fetched = datetime(today.year, today.month, today.day, 23, 50).timestamp()
+        full = {"temperatureNow": 45, "temperatureMax": 47, "temperatureMin": 39, "fetchedAt": fetched}
+        painted = self._run_main(monkeypatch, full)
+        alone = self._run_main(monkeypatch, {**full, "temperatureMax": None, "temperatureMin": None})
+        assert painted.crop((0, 0, 224, 77)).tobytes() == alone.crop((0, 0, 224, 77)).tobytes()
+
+    def test_a_weather_cell_failure_costs_the_weather_not_the_frame(self, monkeypatch):
+        """The smoke gate renders with weather off, so a defect in the new cell
+        would reach every weather-enabled clock unreverted."""
+
+        def broken(*a, **k):
+            raise RuntimeError("cell defect")
+
+        monkeypatch.setattr(literary_clock, "_draw_now_cell", broken)
+        img = self._run_main(monkeypatch, {"temperatureNow": 45, "temperatureMax": 47, "temperatureMin": 39})
+        assert self._cell_ink(img) is None
+        assert img.crop((240, 0, 700, 77)).point(lambda v: 255 if v == 0 else 0).getbbox() is not None, "date kept"
 
 
 class TestTempSlotDomain:

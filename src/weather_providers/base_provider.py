@@ -2,9 +2,12 @@ import datetime
 import glob
 import json
 import logging
+import math
 import os
+import pathlib
 import re
 import tempfile
+import threading
 import time
 from abc import ABC, abstractmethod
 
@@ -12,7 +15,7 @@ import requests
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(_SCRIPT_DIR))
-# Weather responses are a purely derived cache (WEATHER_TTL, default 1h, then
+# Weather responses are a purely derived cache (WEATHER_TTL, default 15 min, then
 # re-fetched on demand), so they belong on tmpfs rather than the SD-backed
 # project root. Writing them under _PROJECT_ROOT cost ~8,760 SD writes/yr when
 # weather is enabled — the largest recurring app-layer flash writer (litclock-dev#434).
@@ -40,17 +43,132 @@ _UNITS_ALLOWED = re.compile(r"^[a-z]+$")
 _COORD_ALLOWED = re.compile(r"^-?\d+(\.\d+)?$")
 
 
+# litclock-dev#992 — the fetch sits in front of the minute's paint, so its cost
+# is paid by the frame. Steady state is ~0.55s on a Zero 2 W (bench,
+# 2026-12-06), but WEATHER_API_TIMEOUT defaults to 15s per phase and DNS is not
+# covered by it at all, so a slow or dead API could hold a frame for 15s+ and
+# then blank the weather. Three bounds, all of which matter more once
+# WEATHER_TTL drops from 3600 to 900 and the fetch happens four times as often:
+#
+# FETCH_BUDGET_S — a hard wall-clock deadline on the whole fetch, DNS included.
+#   The request runs on a daemon thread; past the deadline the paint carries on
+#   without it. The thread keeps going for the rest of the paint (several
+#   seconds) and, if it succeeds late, saves the response itself — so a clock
+#   on a slow link still gets fresh weather a minute later rather than none.
+#   os._exit at the end of the paint takes the thread with it either way.
+#   WEATHER_FETCH_BUDGET_S overrides it, capped at MAX_FETCH_BUDGET_S: the
+#   fetch runs before the render target is computed, so a long budget could
+#   push the frame into the next minute.
+# RETRY_BACKOFF_S — after a failure, do not try again for this long. Without it
+#   a dead API costs every minute's frame the full budget.
+# MAX_STALE_S — on a failure, keep painting the last good response up to this
+#   old rather than dropping the weather. The renderer decides separately
+#   whether each field is still fit to show (see literary_clock).
+FETCH_BUDGET_S = 3.0
+MAX_FETCH_BUDGET_S = 10.0
+RETRY_BACKOFF_S = 300.0
+MAX_STALE_S = 3 * 60 * 60
+# Staging files _write_cache leaves behind when os._exit lands mid-write (the
+# late-save path above). Swept once they are older than this.
+_TMP_LITTER_AGE_S = 120
+
+# OpenWeatherMap puts its API key in the URL (`appid=`), and requests quotes
+# the URL in HTTPError / ConnectionError messages, which reach the journal.
+_APPID_RE = re.compile(r"(appid=)[^&\s'\"]+", re.IGNORECASE)
+
+
+def _redact(text):
+    return _APPID_RE.sub(r"\1<redacted>", str(text))
+
+
+class WeatherFetchError(Exception):
+    """A failed or unusable weather fetch, with any API key already removed
+    from its message (litclock-dev#992)."""
+
+
+# The painter's TEMP_BAND (literary_clock): any temperature outside it is not
+# painted, so a reply carrying only such values is not worth caching. Unit-
+# agnostic by construction. Held equal to TEMP_BAND by tests/test_current_temp.py.
+PAINTABLE_BAND = (-99, 199)
+
+
+def _is_number(value):
+    """A real number the painter would draw: not a bool (JSON true is an int to
+    Python), not a string, finite, and inside PAINTABLE_BAND. A JSON integer
+    past float range is rejected, not raised (litclock-dev#992 review)."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        number = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(number) and PAINTABLE_BAND[0] <= number <= PAINTABLE_BAND[1]
+
+
+def _is_range(high, low):
+    """Today's high and low as the painter would draw them: both paintable, and
+    the high not below the low."""
+    return _is_number(high) and _is_number(low) and float(high) >= float(low)
+
+
+def _env_seconds(name, default, allow_zero=False):
+    """A positive, finite float from the environment, or ``default``. An empty
+    value is env.sh.sample's own unset idiom, so it falls back silently.
+    ``allow_zero`` keeps 0 meaning what it always has for WEATHER_TTL: fetch
+    on every paint (litclock-dev#992 review)."""
+    raw = os.getenv(name, "")
+    if not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        logging.warning(f"{name}={raw!r} is not a number; using {default}")
+        return default
+    if not ((value > 0 or (allow_zero and value == 0)) and math.isfinite(value)):
+        logging.warning(f"{name}={raw!r} is out of range; using {default}")
+        return default
+    return value
+
+
+def _fetch_budget():
+    """The paint's wait for the fetch, in seconds: WEATHER_FETCH_BUDGET_S,
+    capped at MAX_FETCH_BUDGET_S."""
+    return min(_env_seconds("WEATHER_FETCH_BUDGET_S", FETCH_BUDGET_S), MAX_FETCH_BUDGET_S)
+
+
+def _read_cache(cache_file_name):
+    """The cached payload and its mtime, both from ONE open file: a late save
+    can replace the path between a separate stat and open, pairing new bytes
+    with the old file's age (litclock-dev#992 review)."""
+    with open(cache_file_name) as file:
+        mtime = os.fstat(file.fileno()).st_mtime
+        return json.loads(file.read()), mtime
+
+
 def _is_stale(filepath, ttl):
-    """Return True if `filepath` is older than `ttl` seconds or doesn't exist."""
+    """Return True if `filepath` is older than `ttl` seconds or doesn't exist.
+    A file dated in the future (a backward clock step) counts as stale, so a
+    bad mtime can never pin a cache or a back-off in place."""
     verdict = True
     if os.path.isfile(filepath):
-        verdict = time.time() - os.path.getmtime(filepath) > ttl
+        age = time.time() - os.path.getmtime(filepath)
+        verdict = age > ttl or age < -60
     logging.debug("_is_stale(%s) - %s", filepath, verdict)
     return verdict
 
 
 class BaseWeatherProvider(ABC):
-    ttl = float(os.getenv("WEATHER_TTL", 1 * 60 * 60))
+    # _env_seconds, not float(): an empty `export WEATHER_TTL=` used to raise
+    # here at import, which killed every minute's paint (litclock-dev#992).
+    ttl = _env_seconds("WEATHER_TTL", 15 * 60, allow_zero=True)
+    # When the payload get_response_data last returned was fetched (epoch
+    # seconds): the cache file's mtime, or now for a live fetch. Providers
+    # pass it through as ``fetchedAt`` so the renderer can judge each field's
+    # freshness (litclock-dev#992). ``served_stale`` is True only when the
+    # payload is the last good response handed back after a failed or skipped
+    # fetch — the only case the renderer's age limits apply to.
+    fetched_at = None
+    served_stale = False
 
     # Filename stem used to derive this provider's cache file. Subclasses
     # override to distinguish provider responses (e.g. Open-Meteo and
@@ -75,6 +193,12 @@ class BaseWeatherProvider(ABC):
         {"temperatureMin": "2.0", "temperatureMax": "15.1", "icon": "mostly_cloudy", ...}
         """
         pass
+
+    def _payload_usable(self, payload):
+        """Whether a parsed response carries anything the clock can paint.
+        Checked BEFORE the response replaces the cache, so an error body that
+        is valid JSON (``{}``) never overwrites the last good one."""
+        return isinstance(payload, dict)
 
     def c_to_f(self, celsius):
         """
@@ -200,6 +324,15 @@ class BaseWeatherProvider(ABC):
                 p = os.path.join(base, name)
                 if os.path.exists(p):
                     candidates.add(p)
+            # Back-off markers for a previous units/location (litclock-dev#992).
+            candidates.update(glob.glob(os.path.join(base, f"{self._cache_prefix}-*.json.failed")))
+        candidates.discard(active + ".failed")
+        for tmp in glob.glob(os.path.join(_CACHE_DIR, ".weather-cache.tmp.*")):
+            try:
+                if time.time() - os.path.getmtime(tmp) > _TMP_LITTER_AGE_S:
+                    os.unlink(tmp)
+            except OSError:
+                pass
         for f in candidates:
             if f == active:
                 continue
@@ -209,7 +342,7 @@ class BaseWeatherProvider(ABC):
             except OSError as e:
                 logging.debug(f"Could not remove orphan cache {f}: {e}")
 
-    def _write_cache(self, cache_file_name, payload):
+    def _write_cache(self, cache_file_name, payload, mtime=None):
         """Persist a fetched response to the cache, best-effort + atomic.
 
         Best-effort: the tmpfs cache dir (litclock-dev#434) is normally present (created at
@@ -221,6 +354,11 @@ class BaseWeatherProvider(ABC):
         process crash mid-write can't leave a truncated JSON that the next
         cache-hit read would choke on (matching ``literary_clock``'s
         ``_write_status_file`` and ``collected_marker._atomic_write``).
+
+        ``mtime`` dates the staging file BEFORE the replace, so the date and the
+        content land together: a kill between them cannot leave new bytes with
+        the wrong age. Returns True only when the cache was replaced, so a
+        failed save never re-dates the old file (litclock-dev#992 port review).
         """
         cache_dir = os.path.dirname(cache_file_name)
         tmp_path = None
@@ -230,10 +368,14 @@ class BaseWeatherProvider(ABC):
             fd, tmp_path = tempfile.mkstemp(dir=cache_dir or None, prefix=".weather-cache.tmp.")
             with os.fdopen(fd, "w") as text_file:
                 json.dump(payload, text_file, indent=4)
+            if mtime is not None:
+                os.utime(tmp_path, (mtime, mtime))
             os.replace(tmp_path, cache_file_name)
             tmp_path = None
+            return True
         except OSError as e:
             logging.warning(f"Weather cache write skipped ({cache_file_name}): {e}")
+            return False
         finally:
             if tmp_path is not None:
                 try:
@@ -253,34 +395,126 @@ class BaseWeatherProvider(ABC):
         if cache_file_name is None:
             cache_file_name = self._cache_file_path()
             self._sweep_orphan_caches(active=cache_file_name)
-        response_json = False
 
-        if _is_stale(cache_file_name, self.ttl):
+        if not _is_stale(cache_file_name, self.ttl) and not self._from_earlier_day(cache_file_name):
+            logging.info("Found in cache.")
+            payload, self.fetched_at = _read_cache(cache_file_name)
+            self.served_stale = False
+            return payload
+
+        # The back-off protects frames from paying the budget every minute
+        # while a last good response is there to paint instead. With nothing
+        # to serve (first paint after boot, a new location, a reset) there is
+        # nothing to protect: retry on the next paint (litclock-dev#992 review).
+        failed_marker = cache_file_name + ".failed"
+        if not self._has_fallback(cache_file_name) or _is_stale(failed_marker, RETRY_BACKOFF_S):
             logging.info("Cache file is stale. Fetching from source.")
             try:
-                timeout = int(os.getenv("WEATHER_API_TIMEOUT", 15))
+                response_json = self._fetch_within_budget(url, headers, cache_file_name, failed_marker)
+            except ImportError:
+                raise  # a broken dependency is not a weather outage
+            except Exception as error:
+                logging.error(f"Request failed: {_redact(error)}")
+                self._mark_failed(failed_marker)
+                return self._stale_or_raise(cache_file_name, error)
+            self.fetched_at = time.time()
+            self.served_stale = False
+            return response_json
+
+        logging.info("Weather fetch failed recently; not retrying yet.")
+        return self._stale_or_raise(cache_file_name, WeatherFetchError("weather fetch in back-off after a failure"))
+
+    @staticmethod
+    def _has_fallback(cache_file_name):
+        """Whether _stale_or_raise would have a last good response to paint."""
+        try:
+            age = time.time() - os.path.getmtime(cache_file_name)
+        except OSError:
+            return False
+        return 0 <= age <= MAX_STALE_S
+
+    @staticmethod
+    def _from_earlier_day(cache_file_name):
+        """A cache written on an earlier local day holds yesterday's high and
+        low, so it is refetched at midnight however fresh it is by TTL."""
+        try:
+            written = datetime.datetime.fromtimestamp(os.path.getmtime(cache_file_name)).date()
+        except OSError:
+            return False
+        return written < datetime.datetime.now().date()
+
+    def _fetch_within_budget(self, url, headers, cache_file_name, failed_marker):
+        """GET ``url``, parse it, and save it, giving up waiting after the budget
+        of wall-clock time however the time is spent (DNS, connect, a trickling
+        body). The save happens on the worker thread, so a response that lands
+        after the paint stopped waiting is still kept. litclock-dev#992."""
+        budget = _fetch_budget()
+        # NOT capped at the budget: the paint stops waiting at the budget, but
+        # the worker keeps going for the rest of the paint, and a server that
+        # takes 4s to answer must still be able to land a late save (litclock-dev#992
+        # review). os._exit at the end of the paint bounds it either way.
+        timeout = _env_seconds("WEATHER_API_TIMEOUT", 15.0)
+        result = {}
+        started = time.time()
+
+        def run():
+            try:
                 response = requests.get(url, headers=headers, timeout=timeout)
                 response.raise_for_status()
-                response_data = response.text
-                response_json = json.loads(response_data)
-            except requests.exceptions.Timeout as error:
-                logging.error(f"Request timed out: {error}")
-                raise
-            except Exception as error:
-                logging.error(f"Request failed: {error}")
-                if "response" in dir() and response is not None:
-                    logging.error(f"Response text: {response.text}")
-                    logging.error(f"Response headers: {response.headers}")
-                raise
-            # Persisting the response is best-effort and happens AFTER the fetch
-            # try-block so a cache-write failure can never sink the render — we
-            # already hold the freshly-fetched data (litclock-dev#434 review). On a real Pi
-            # the pi user can't create /run/litclock if it's somehow missing
-            # (root-owned /run parent), so a hard failure here would drop
-            # weather entirely; instead we log and return the live data.
-            self._write_cache(cache_file_name, response_json)
-        else:
-            logging.info("Found in cache.")
-            with open(cache_file_name) as file:
-                return json.loads(file.read())
-        return response_json
+                payload = json.loads(response.text)
+                if not self._payload_usable(payload):
+                    raise WeatherFetchError("weather response carried nothing usable")
+            except ImportError as error:
+                result["error"] = error
+                return
+            except Exception as error:  # handed to the caller, key removed
+                result["error"] = WeatherFetchError(_redact(f"{type(error).__name__}: {error}"))
+                return
+            # Best-effort and after the fetch, so a cache-write failure can never
+            # sink the render — the caller already holds the data (litclock-dev#434 review).
+            # Dated by when the request STARTED: a response asked for at
+            # 23:59:56 and saved after midnight holds yesterday's range, and must
+            # read as yesterday's (litclock-dev#992 review). A failed save leaves the old
+            # cache and the back-off marker exactly as they were (litclock-dev#992 port review).
+            if self._write_cache(cache_file_name, payload, mtime=started):
+                try:
+                    os.unlink(failed_marker)
+                except OSError:
+                    pass
+            result["json"] = payload
+
+        worker = threading.Thread(target=run, name="weather-fetch", daemon=True)
+        worker.start()
+        worker.join(budget)
+        if worker.is_alive():
+            raise WeatherFetchError(f"weather fetch exceeded its {budget:g}s budget")
+        if "error" in result:
+            raise result["error"]
+        return result["json"]
+
+    def _mark_failed(self, failed_marker):
+        """Record a failed fetch so the next minutes do not each pay the budget
+        again. Best-effort: losing the marker costs one more attempt, no more."""
+        try:
+            pathlib.Path(failed_marker).touch()
+        except OSError as e:
+            logging.debug(f"Could not record the weather fetch failure ({failed_marker}): {e}")
+
+    def _stale_or_raise(self, cache_file_name, error):
+        """After a failed or skipped fetch, the last good response if it is no
+        older than MAX_STALE_S; otherwise re-raise, and the frame goes out
+        without weather as it always has. The renderer decides which of its
+        fields are still fit to paint (``served_stale``)."""
+        try:
+            payload, mtime = _read_cache(cache_file_name)
+            age = time.time() - mtime
+            if 0 <= age <= MAX_STALE_S:
+                self.fetched_at = mtime
+                self.served_stale = True
+                logging.warning(
+                    f"Weather fetch unavailable ({_redact(error)}); using the last response, {age / 60:.0f} min old"
+                )
+                return payload
+        except (OSError, ValueError):
+            pass
+        raise error

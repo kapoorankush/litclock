@@ -258,6 +258,9 @@ RUNTIME_VALIDATION_MEMO_FILE="$STATE_DIR/runtime-render-validation.json"
 # (a reset or a rollback tick removes the memo without re-asking). Stage B
 # gates the flag flip on THIS file, sha-matched (litclock-dev#875 red team).
 RUNTIME_SELFTEST_RECORD_FILE="$STATE_DIR/runtime-render-selftest.json"
+# litclock-dev#992: present once the WEATHER_TTL 3600 -> 900 move has been
+# decided on this clock, either way. See _weather_ttl_migrate.
+WEATHER_TTL_MIGRATED_FILE="$STATE_DIR/weather-ttl-migrated"
 # litclock-dev#845 — where the revert arms re-install the clock units from
 # (_reinstall_clock_units_from_tree). Overridable only so the executed tests
 # can point the arms at a fake directory; Phase 5's loop names
@@ -2476,6 +2479,73 @@ _runtime_render_migrate() {
     return 0
 }
 
+# litclock-dev#992 — move an UNEDITED weather cache TTL from 3600 to 900, ONCE
+# per clock. env.sh.sample only BACKFILLS missing keys (Phase 3), so a new
+# default never reaches a device that already carries the old one. 3600 is the
+# value every seeder wrote, and nothing in the PWA sets this key, so an
+# exported `=3600` that is the ONLY active assignment is treated as the seeded
+# default; anything else (another value, a duplicate, a bare assignment) is an
+# owner's hand edit and is left alone. KNOWN LIMIT, accepted by the owner: the
+# README used to show `export WEATHER_TTL=3600`, so an owner who copied it looks
+# exactly like a seeded clock and is moved once. The decision is recorded in
+# WEATHER_TTL_MIGRATED_FILE whatever it was, so an owner who sets 3600 again
+# afterwards keeps it, and a refusal is not re-logged every week. Same guarded
+# rewrite as Stage B above: whole body, herestring (no pipeline), line count
+# unchanged, atomic, under the env.sh lock. A lock timeout or a failed rewrite
+# records nothing and retries next tick; env.sh is unchanged either way.
+_weather_ttl_migrate_locked() {
+    local env_file="$1" body new sed_rc before_lines after_lines total seeded
+    body=$(cat "$env_file" 2>/dev/null) || return 1
+    # grep -c: rc 1 is a clean zero count, anything higher is an error that
+    # must decide nothing (a "hand-edited" verdict is recorded for good).
+    local grep_rc
+    total=$(grep -cE '^[[:space:]]*(export[[:space:]]+)?WEATHER_TTL=' <<<"$body"); grep_rc=$?
+    [[ "$grep_rc" -le 1 ]] || return 1
+    seeded=$(grep -cE '^[[:space:]]*export[[:space:]]+WEATHER_TTL=3600[[:space:]]*$' <<<"$body"); grep_rc=$?
+    [[ "$grep_rc" -le 1 ]] || return 1
+    if [[ "$total" -ne 1 || "$seeded" -ne 1 ]]; then
+        return 3  # not the seeded default: an owner's choice, or already moved
+    fi
+    new=$(sed -E 's/^([[:space:]]*export[[:space:]]+)WEATHER_TTL=3600[[:space:]]*$/\1WEATHER_TTL=900/' <<<"$body")
+    sed_rc=$?
+    [[ "$sed_rc" -eq 0 ]] || return 1
+    before_lines=$(printf '%s\n' "$body" | wc -l)
+    after_lines=$(printf '%s\n' "$new" | wc -l)
+    [[ "$before_lines" -eq "$after_lines" && "$new" != "$body" ]] || return 1
+    _atomic_write_env_sh_finalize_from_body "$env_file" "$new" || return 1
+    return 0
+}
+
+_weather_ttl_migrate() {
+    local env_file="$INSTALL_DIR/env.sh" rc
+    [[ -f "$WEATHER_TTL_MIGRATED_FILE" ]] && return 0
+    [[ -f "$env_file" && -r "$env_file" ]] || return 0
+    # Not on the seeded 3600 (already 900, or an owner's value): nothing to
+    # move, now or later. Record that so a later 3600 is the owner's own. Only
+    # on a CLEAN no-match (grep rc 1): a read error (rc 2) decides nothing and
+    # the next tick looks again (litclock-dev#992 review).
+    local grep_rc=0
+    grep -qE '^[[:space:]]*export[[:space:]]+WEATHER_TTL=3600[[:space:]]*$' "$env_file" 2>/dev/null || grep_rc=$?
+    if [[ "$grep_rc" -eq 1 ]]; then
+        atomic_write_file "$WEATHER_TTL_MIGRATED_FILE" "not-needed" || true
+        return 0
+    elif [[ "$grep_rc" -ne 0 ]]; then
+        return 0
+    fi
+    ENV_FILE_DEFAULT="$env_file" with_env_lock _weather_ttl_migrate_locked "$env_file"
+    rc=$?
+    case "$rc" in
+        0|3) atomic_write_file "$WEATHER_TTL_MIGRATED_FILE" "rc=$rc" || true ;;
+    esac
+    case "$rc" in
+        0) log_info "Weather refresh: WEATHER_TTL moved from 3600 to 900 in env.sh (litclock-dev#992)" ;;
+        3) log_info "Weather refresh: WEATHER_TTL looks hand-edited — leaving it alone (litclock-dev#992)" ;;
+        75) log_warn "Weather refresh: env.sh is locked by another writer — will retry next tick (litclock-dev#992)" ;;
+        *) log_warn "Weather refresh: the env.sh rewrite did not complete (rc=$rc); env.sh is unchanged — will retry next tick (litclock-dev#992)" ;;
+    esac
+    return 0
+}
+
 # litclock-dev#871 Stage A — the runtime-render SELF-TEST, shipped INERT one
 # release ahead of Stage B.
 #
@@ -2831,6 +2901,12 @@ if [[ "$smoke_rc" -eq 0 ]]; then
         # Inside the same marker/rollback gate on purpose: without a marker the
         # painter declines before it tries, so there is nothing to migrate to.
         _runtime_render_migrate
+    fi
+    # litclock-dev#992 — only on a release that passed its smoke gate, and not
+    # while fleeing one (ROLLBACK_MODE): the TTL belongs to the code that reads
+    # it, though an old release on 900 is merely more chatty, never wrong.
+    if [[ "${ROLLBACK_MODE:-0}" -ne 1 ]]; then
+        _weather_ttl_migrate
     fi
 else
     log_error "Smoke test failed (exit $smoke_rc) — reverting to $REVERT_SHA"
