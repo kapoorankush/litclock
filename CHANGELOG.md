@@ -4,6 +4,8 @@ All notable changes to LitClock are documented here. Format loosely follows [Kee
 
 ## [Unreleased]
 
+## [v0.238.0] - 2026-12-07
+
 ### Added
 
 - The clock now shows the current temperature, with today's low and high on a small bar beneath it.
